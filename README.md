@@ -27,5 +27,5 @@ python earth_traffic_helper.py [--port 47821] [--server URL] [--data DIR]
 ## For the maintainer
 
 The source lives in the Earth Traffic repository, `helper/earth_traffic_helper.py`. This repository holds this README,
-`beamngEarth_addon.json` and the licence. Each release has exactly one asset, `earth_traffic_helper.py`. Releases are
+`beamngEarth_addon.json`. Each release has exactly one asset, `earth_traffic_helper.py`. Releases are
 full releases, not pre-releases: BeamNG.Earth's Add-ons page installs only the newest full release.
