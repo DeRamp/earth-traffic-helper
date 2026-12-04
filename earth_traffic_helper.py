@@ -1,0 +1,530 @@
+"""Earth Traffic helper: sends Earth Traffic's in-game bug reports and opt-in stats over HTTPS.
+
+BeamNG.drive's Lua cannot reach the internet (its sockets only reach this computer, with no HTTPS), so the mod talks to
+this program on 127.0.0.1 and this program talks to the stats server (earth-rally-stats, which Earth Traffic shares
+with Earth Rally). One file, Python's standard library only, so BeamNG.Earth's Add-ons page can run it with its own
+Python (add-on kind "companion"). No GitHub token is here or in the mod: the server holds it.
+
+    python earth_traffic_helper.py [--port 47821] [--server URL] [--data DIR]
+
+The mod's side is hwTraffic/helper.lua. Each line it sends is one JSON request, {"id": n, "op": ..., ...}; each line
+back is the answer, {"id": n, "ok": true | false, ...}. Ops:
+
+    hello                     -> {version, server, queued}
+    report {report, screenshot}
+                              -> {status: issue | comment | inbox | queued, issue}  (the report sent, or kept to send)
+    stats {events}            -> {} once the server took them; {queued: true} when it could not be reached
+
+A report is the game's cleaned report (text, versions, situation, errors) plus `bundle`, the private part (log tails,
+GPS when the player ticked it). `screenshot` is the path of a JPEG the game saved under its user folder; it is read
+here, put in the bundle, and the bundle is gzipped and sent. Anything not sent is kept in DATA/queue/ and sent again
+every RETRY_S while this runs. DATA is ~/.earth_traffic_helper. DATA/reporter.txt holds a random number sent with
+reports only, so the server can hold each player to a few reports a day; it is never sent with stats.
+"""
+import argparse
+import base64
+import gzip
+import json
+import logging
+import os
+import re
+import secrets
+import socketserver
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+VERSION = "1.0.0"
+DEFAULT_PORT = 47821                  # (Earth Rally's helper is 47820)
+DEFAULT_SERVER = os.environ.get("EARTH_TRAFFIC_SERVER", "https://earth-rally-stats.station68.workers.dev")
+HTTP_TIMEOUT_S = 30
+RETRY_S = 300
+LINE_MAX = 8 << 20
+BUNDLE_MAX = 1000 * 1024              # gzip bytes (the server takes up to 1 MiB)
+SHOT_MAX = 2 << 20                    # a screenshot file bigger than this is left out
+QUEUE_MAX = 100
+MAX_TRIES = 20
+STATS_MAX = 50
+HEX32 = re.compile(r"^[0-9a-f]{32}$")
+
+log = logging.getLogger("earth_traffic_helper")
+
+# Roots the server's certificates come from, used only when the PC's own stores fail the check (copied from Earth
+# Rally's helper, where an expired same-name root in Windows broke Python's check: Earth Rally #81).
+OWN_ROOTS = """-----BEGIN CERTIFICATE-----
+MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
+TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
+cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4
+WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu
+ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY
+MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc
+h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+
+0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U
+A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW
+T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH
+B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC
+B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv
+KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn
+OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn
+jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw
+qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI
+rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV
+HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq
+hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL
+ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ
+3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK
+NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5
+ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur
+TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC
+jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc
+oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq
+4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA
+mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
+emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQsw
+CQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2gg
+R3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00
+MDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBT
+ZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYw
+EAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW
++1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9
+ItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0T
+AQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZI
+zj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdW
+tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1
+/q4AaOeMSQ+2b1tbFfLn
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIB2TCCAWCgAwIBAgIRAKQCa6LvbHwg1AR+XmWmk4AwCgYIKoZIzj0EAwMwLjEL
+MAkGA1UEBhMCVVMxDTALBgNVBAoTBElTUkcxEDAOBgNVBAMTB1Jvb3QgWUUwHhcN
+MjUwOTAzMDAwMDAwWhcNNDUwOTAyMjM1OTU5WjAuMQswCQYDVQQGEwJVUzENMAsG
+A1UEChMESVNSRzEQMA4GA1UEAxMHUm9vdCBZRTB2MBAGByqGSM49AgEGBSuBBAAi
+A2IABDwS/6vhrcVqcbBo+wgdI3fwn9x7DNJJOY/lTOti0vkwuRN87RhEhTH17E7X
+yFjWsPYhIPt/wzOqxTd2b+4ZJNy9ID04YywF9U5zasDVyGSNErVNtz8uSGh5izW8
+7j77GaNCMEAwDgYDVR0PAQH/BAQDAgEGMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0O
+BBYEFKPIJlqOoUzQNWP8myPIOq5W809WMAoGCCqGSM49BAMDA2cAMGQCMHhMr8N9
+LdL1VQKs9BdV81r76eXRB6mtjuNjzk6/lBsPNToWLTDzGYgtQKO1jl63uAIwGV7m
+onyF377c+MM1oqVNs17sgu7F9YKZwgLmVbeOMDbKAXHtKMDLbiGllCcs8f47
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIFVzCCAz+gAwIBAgINAgPlk28xsBNJiGuiFzANBgkqhkiG9w0BAQwFADBHMQsw
+CQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEU
+MBIGA1UEAxMLR1RTIFJvb3QgUjEwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAw
+MDAwWjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZp
+Y2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjEwggIiMA0GCSqGSIb3DQEBAQUA
+A4ICDwAwggIKAoICAQC2EQKLHuOhd5s73L+UPreVp0A8of2C+X0yBoJx9vaMf/vo
+27xqLpeXo4xL+Sv2sfnOhB2x+cWX3u+58qPpvBKJXqeqUqv4IyfLpLGcY9vXmX7w
+Cl7raKb0xlpHDU0QM+NOsROjyBhsS+z8CZDfnWQpJSMHobTSPS5g4M/SCYe7zUjw
+TcLCeoiKu7rPWRnWr4+wB7CeMfGCwcDfLqZtbBkOtdh+JhpFAz2weaSUKK0Pfybl
+qAj+lug8aJRT7oM6iCsVlgmy4HqMLnXWnOunVmSPlk9orj2XwoSPwLxAwAtcvfaH
+szVsrBhQf4TgTM2S0yDpM7xSma8ytSmzJSq0SPly4cpk9+aCEI3oncKKiPo4Zor8
+Y/kB+Xj9e1x3+naH+uzfsQ55lVe0vSbv1gHR6xYKu44LtcXFilWr06zqkUspzBmk
+MiVOKvFlRNACzqrOSbTqn3yDsEB750Orp2yjj32JgfpMpf/VjsPOS+C12LOORc92
+wO1AK/1TD7Cn1TsNsYqiA94xrcx36m97PtbfkSIS5r762DL8EGMUUXLeXdYWk70p
+aDPvOmbsB4om3xPXV2V4J95eSRQAogB/mqghtqmxlbCluQ0WEdrHbEg8QOB+DVrN
+VjzRlwW5y0vtOUucxD/SVRNuJLDWcfr0wbrM7Rv1/oFB2ACYPTrIrnqYNxgFlQID
+AQABo0IwQDAOBgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4E
+FgQU5K8rJnEaK0gnhS9SZizv8IkTcT4wDQYJKoZIhvcNAQEMBQADggIBAJ+qQibb
+C5u+/x6Wki4+omVKapi6Ist9wTrYggoGxval3sBOh2Z5ofmmWJyq+bXmYOfg6LEe
+QkEzCzc9zolwFcq1JKjPa7XSQCGYzyI0zzvFIoTgxQ6KfF2I5DUkzps+GlQebtuy
+h6f88/qBVRRiClmpIgUxPoLW7ttXNLwzldMXG+gnoot7TiYaelpkttGsN/H9oPM4
+7HLwEXWdyzRSjeZ2axfG34arJ45JK3VmgRAhpuo+9K4l/3wV3s6MJT/KYnAK9y8J
+ZgfIPxz88NtFMN9iiMG1D53Dn0reWVlHxYciNuaCp+0KueIHoI17eko8cdLiA6Ef
+MgfdG+RCzgwARWGAtQsgWSl4vflVy2PFPEz0tv/bal8xa5meLMFrUKTX5hgUvYU/
+Z6tGn6D/Qqc6f1zLXbBwHSs09dR2CQzreExZBfMzQsNhFRAbd03OIozUhfJFfbdT
+6u9AWpQKXCBfTkBdYiJ23//OYb2MI3jSNwLgjt7RETeJ9r/tSQdirpLsQBqvFAnZ
+0E6yove+7u7Y/9waLd64NnHi/Hm3lCXRSHNboTXns5lndcEZOitHTtNCjv0xyBZm
+2tIMPNuzjsmhDYAPexZ3FL//2wmUspO8IFgV6dtxQ/PeEMMA3KgqlbbC1j+Qa3bb
+bP6MvPJwNQzcmRk13NfIRmPVNnGuV/u3gm3c
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIFVzCCAz+gAwIBAgINAgPlrsWNBCUaqxElqjANBgkqhkiG9w0BAQwFADBHMQsw
+CQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEU
+MBIGA1UEAxMLR1RTIFJvb3QgUjIwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAw
+MDAwWjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZp
+Y2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjIwggIiMA0GCSqGSIb3DQEBAQUA
+A4ICDwAwggIKAoICAQDO3v2m++zsFDQ8BwZabFn3GTXd98GdVarTzTukk3LvCvpt
+nfbwhYBboUhSnznFt+4orO/LdmgUud+tAWyZH8QiHZ/+cnfgLFuv5AS/T3KgGjSY
+6Dlo7JUle3ah5mm5hRm9iYz+re026nO8/4Piy33B0s5Ks40FnotJk9/BW9BuXvAu
+MC6C/Pq8tBcKSOWIm8Wba96wyrQD8Nr0kLhlZPdcTK3ofmZemde4wj7I0BOdre7k
+RXuJVfeKH2JShBKzwkCX44ofR5GmdFrS+LFjKBC4swm4VndAoiaYecb+3yXuPuWg
+f9RhD1FLPD+M2uFwdNjCaKH5wQzpoeJ/u1U8dgbuak7MkogwTZq9TwtImoS1mKPV
++3PBV2HdKFZ1E66HjucMUQkQdYhMvI35ezzUIkgfKtzra7tEscszcTJGr61K8Yzo
+dDqs5xoic4DSMPclQsciOzsSrZYuxsN2B6ogtzVJV+mSSeh2FnIxZyuWfoqjx5RW
+Ir9qS34BIbIjMt/kmkRtWVtd9QCgHJvGeJeNkP+byKq0rxFROV7Z+2et1VsRnTKa
+G73VululycslaVNVJ1zgyjbLiGH7HrfQy+4W+9OmTN6SpdTi3/UGVN4unUu0kzCq
+gc7dGtxRcw1PcOnlthYhGXmy5okLdWTK1au8CcEYof/UVKGFPP0UJAOyh9OktwID
+AQABo0IwQDAOBgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4E
+FgQUu//KjiOfT5nK2+JopqUVJxce2Q4wDQYJKoZIhvcNAQEMBQADggIBAB/Kzt3H
+vqGf2SdMC9wXmBFqiN495nFWcrKeGk6c1SuYJF2ba3uwM4IJvd8lRuqYnrYb/oM8
+0mJhwQTtzuDFycgTE1XnqGOtjHsB/ncw4c5omwX4Eu55MaBBRTUoCnGkJE+M3DyC
+B19m3H0Q/gxhswWV7uGugQ+o+MePTagjAiZrHYNSVc61LwDKgEDg4XSsYPWHgJ2u
+NmSRXbBoGOqKYcl3qJfEycel/FVL8/B/uWU9J2jQzGv6U53hkRrJXRqWbTKH7QMg
+yALOWr7Z6v2yTcQvG99fevX4i8buMTolUVVnjWQye+mew4K6Ki3pHrTgSAai/Gev
+HyICc/sgCq+dVEuhzf9gR7A/Xe8bVr2XIZYtCtFenTgCR2y59PYjJbigapordwj6
+xLEokCZYCDzifqrXPW+6MYgKBesntaFJ7qBFVHvmJ2WZICGoo7z7GJa7Um8M7YNR
+TOlZ4iBgxcJlkoKM8xAfDoqXvneCbT+PHV28SSe9zE8P4c52hgQjxcCMElv924Sg
+JPFI/2R80L5cFtHvma3AH/vLrrw4IgYmZNralw4/KBVEqE8AyvCazM90arQ+POuV
+7LXTWtiBmelDGDfrs7vRWGJB82bSj6p4lVQgw1oudCvV0b4YacCs1aTPObpRhANl
+6WLAYv7YTVWW4tAR+kg0Eeye7QUd5MjWHYbL
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIICCTCCAY6gAwIBAgINAgPluILrIPglJ209ZjAKBggqhkjOPQQDAzBHMQswCQYD
+VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG
+A1UEAxMLR1RTIFJvb3QgUjMwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw
+WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz
+IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjMwdjAQBgcqhkjOPQIBBgUrgQQAIgNi
+AAQfTzOHMymKoYTey8chWEGJ6ladK0uFxh1MJ7x/JlFyb+Kf1qPKzEUURout736G
+jOyxfi//qXGdGIRFBEFVbivqJn+7kAHjSxm65FSWRQmx1WyRRK2EE46ajA2ADDL2
+4CejQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW
+BBTB8Sa6oC2uhYHP0/EqEr24Cmf9vDAKBggqhkjOPQQDAwNpADBmAjEA9uEglRR7
+VKOQFhG/hMjqb2sXnh5GmCCbn9MN2azTL818+FsuVbu/3ZL3pAzcMeGiAjEA/Jdm
+ZuVDFhOD3cffL74UOO0BzrEXGhF16b0DjyZ+hOXJYKaV11RZt+cRLInUue4X
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD
+VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG
+A1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw
+WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz
+IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNi
+AATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyi
+QHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvR
+HYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW
+BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D
+9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8
+p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
+-----END CERTIFICATE-----
+"""
+
+# A last pass over everything that leaves this PC (the game cleans first): user names in paths, emails, IPs.
+_CLEAN = [
+    (re.compile(r"([A-Za-z]:[\\/]+Users[\\/]+)[^\\/\s\"']+", re.I), r"\1<user>"),
+    (re.compile(r"(/(?:home|Users)/)[^/\s\"']+"), r"\1<user>"),
+    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "<email>"),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<ip>"),
+    (re.compile(r"\b7656119\d{10}\b"), "<steamid>"),
+]
+
+
+def clean(text):
+    for rx, sub in _CLEAN:
+        text = rx.sub(sub, text)
+    return text
+
+
+def clean_tree(v):
+    if isinstance(v, str):
+        return clean(v)
+    if isinstance(v, list):
+        return [clean_tree(x) for x in v]
+    if isinstance(v, dict):
+        return {k: clean_tree(x) for k, x in v.items()}
+    return v
+
+
+class Helper:
+    def __init__(self, server, data_dir, opener=None):
+        self.server = (server or "").rstrip("/")
+        self.data = data_dir
+        self.qdir = os.path.join(data_dir, "queue")
+        os.makedirs(self.qdir, exist_ok=True)
+        self.open = opener or self._urlopen
+        self.own_roots = None
+        self.lock = threading.Lock()
+        self.reporter = self._reporter()
+
+    # ---- files
+
+    def _reporter(self):
+        p = os.path.join(self.data, "reporter.txt")
+        try:
+            with open(p, encoding="utf-8") as f:
+                r = f.read().strip()
+            if HEX32.match(r):
+                return r
+        except OSError:
+            pass
+        r = secrets.token_hex(16)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(r)
+        return r
+
+    def queued(self):
+        try:
+            return sorted(n for n in os.listdir(self.qdir) if n.endswith(".json"))
+        except OSError:
+            return []
+
+    def _keep(self, kind, key, item):
+        names = self.queued()
+        if len(names) >= QUEUE_MAX:
+            log.warning("queue full: dropping the oldest, %s", names[0])
+            self._drop(names[0])
+        name = "%d-%s-%s.json" % (int(time.time() * 1000), kind, key)
+        tmp = os.path.join(self.qdir, name + ".part")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"kind": kind, "tries": 0, "item": item}, f)
+        os.replace(tmp, os.path.join(self.qdir, name))
+
+    def _drop(self, name):
+        try:
+            os.remove(os.path.join(self.qdir, name))
+        except OSError:
+            pass
+
+    # ---- network
+
+    def post(self, path, body):
+        """(status, answer); status 0 when the server could not be reached."""
+        if not self.server:
+            return 0, {"error": "no server is set (--server)"}
+        data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(self.server + path, data=data, method="POST",
+                                     headers={"content-type": "application/json",
+                                              "user-agent": "earth-traffic-helper/" + VERSION})
+        try:
+            with self.open(req, timeout=HTTP_TIMEOUT_S) as r:
+                raw = r.read().decode("utf-8")
+                return r.status, (json.loads(raw) if raw.strip() else {})
+        except urllib.error.HTTPError as e:
+            try:
+                answer = json.loads(e.read().decode("utf-8") or "{}")
+            except ValueError:
+                answer = {}
+            answer.setdefault("error", "server answered %d" % e.code)
+            return e.code, answer
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            return 0, {"error": "the server cannot be reached (%s)" % getattr(e, "reason", e)}
+
+    def _urlopen(self, req, timeout):
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.URLError as e:
+            if not isinstance(e.reason, ssl.SSLCertVerificationError):
+                raise
+            log.warning("the PC's certificates failed the check (%s): trying the helper's own", e.reason)
+        if self.own_roots is None:
+            self.own_roots = ssl.create_default_context(cadata=OWN_ROOTS)
+        return urllib.request.urlopen(req, timeout=timeout, context=self.own_roots)
+
+    # ---- reports
+
+    def build_report(self, rep, screenshot=None):
+        """The message the server takes: the report's fields, the reporter, and the bundle gzipped and base64ed."""
+        if not isinstance(rep, dict) or not HEX32.match(str(rep.get("id", ""))):
+            raise ValueError("a report needs its id")
+        rep = clean_tree(rep)
+        bundle = rep.pop("bundle", None) or {}
+        if not isinstance(bundle, dict):
+            bundle = {}
+        if screenshot and rep.get("screenshot"):
+            shot = self._read_shot(screenshot)
+            if shot:
+                bundle["screenshot_jpg_b64"] = shot
+        out = dict(rep, app="traffic", reporter=self.reporter)
+        packed = self._pack(bundle)
+        if packed is not None:
+            out["bundle"] = packed
+        return out
+
+    @staticmethod
+    def _read_shot(path):
+        p = str(path)
+        if not re.search(r"[\\/]hwTraffic[\\/]reports[\\/][0-9a-f]{32}\.jpe?g$", p, re.I):
+            log.warning("screenshot path refused: %s", clean(p))
+            return None
+        try:
+            if os.path.getsize(p) > SHOT_MAX:
+                return None
+            with open(p, "rb") as f:
+                return base64.b64encode(f.read()).decode("ascii")
+        except OSError:
+            return None
+
+    @staticmethod
+    def _pack(bundle):
+        """gzip + base64 of the bundle, shrunk until it fits: the screenshot goes first, then the oldest log lines."""
+        if not bundle:
+            return None
+        b = dict(bundle)
+        for _ in range(12):
+            z = gzip.compress(json.dumps(b).encode("utf-8"), 6)
+            if len(z) <= BUNDLE_MAX:
+                return base64.b64encode(z).decode("ascii")
+            if "screenshot_jpg_b64" in b:
+                b.pop("screenshot_jpg_b64")
+                b["screenshot_dropped"] = "too big"
+                continue
+            logs = b.get("logs")
+            if isinstance(logs, dict) and logs:
+                for k, v in list(logs.items()):
+                    if isinstance(v, str):
+                        logs[k] = v[len(v) // 2:]
+                continue
+            break
+        return None
+
+    def send_report(self, msg):
+        st, a = self.post("/v1/report", msg)
+        if st == 200 and a.get("ok"):
+            return "sent", a
+        if st == 429:
+            return "limited", a          # (a few reports a day: kept, sent on a later day)
+        if st == 0 or st >= 500:
+            return "later", a
+        return "refused", a
+
+    def report(self, req):
+        msg = self.build_report(req.get("report"), req.get("screenshot"))
+        with self.lock:
+            how, a = self.send_report(msg)
+            if how == "sent":
+                return {"ok": True, "status": a.get("status"), "issue": a.get("issue")}
+            if how in ("later", "limited"):
+                self._keep("report", msg["id"], msg)
+                return {"ok": True, "status": "queued", "why": a.get("error")}
+        return {"ok": False, "error": a.get("error") or "the server refused the report"}
+
+    # ---- stats
+
+    def stats(self, req):
+        events = req.get("events")
+        if not isinstance(events, list) or not events or len(events) > STATS_MAX:
+            return {"ok": False, "error": "stats: 1 to %d events" % STATS_MAX}
+        events = clean_tree(events)
+        st, a = self.post("/v1/events", {"app": "traffic", "events": events})
+        if st in (200, 204):
+            return {"ok": True}
+        if st == 0 or st >= 500:
+            with self.lock:
+                self._keep("stats", secrets.token_hex(4), events)
+            return {"ok": True, "queued": True}
+        return {"ok": False, "status": st, "error": a.get("error")}
+
+    # ---- the queue
+
+    def flush_queue(self):
+        sent = 0
+        with self.lock:
+            for name in self.queued():
+                p = os.path.join(self.qdir, name)
+                try:
+                    with open(p, encoding="utf-8") as f:
+                        q = json.load(f)
+                except (OSError, ValueError):
+                    self._drop(name)
+                    continue
+                if q.get("kind") == "report":
+                    how, _ = self.send_report(q["item"])
+                else:
+                    st, _ = self.post("/v1/events", {"app": "traffic", "events": q["item"]})
+                    how = "sent" if st in (200, 204) else ("later" if st == 0 or st >= 500 else "refused")
+                if how == "sent":
+                    sent += 1
+                    self._drop(name)
+                elif how == "refused" or (how == "later" and q.get("tries", 0) + 1 >= MAX_TRIES):
+                    self._drop(name)
+                elif how == "limited":
+                    break                        # (today's reports are used up: the rest waits for a later round)
+                else:
+                    q["tries"] = q.get("tries", 0) + 1
+                    with open(p, "w", encoding="utf-8") as f:
+                        json.dump(q, f)
+                    break                        # (the server cannot be reached: the rest waits for the next round)
+        return sent
+
+    # ---- requests
+
+    def hello(self, _req):
+        return {"ok": True, "version": VERSION, "server": self.server or None, "queued": len(self.queued())}
+
+    OPS = ("hello", "report", "stats")
+
+    def handle(self, req):
+        op = req.get("op") if isinstance(req, dict) else None
+        if op not in self.OPS:
+            return {"ok": False, "error": "unknown op %r" % (op,)}
+        try:
+            return getattr(self, op)(req)
+        except Exception as e:      # (one bad request never stops the helper)
+            log.exception("op %s failed", op)
+            return {"ok": False, "error": "helper error: %s" % e}
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        helper = self.server.helper
+        wlock = threading.Lock()
+
+        def answer(req):
+            out = helper.handle(req)
+            out["id"] = req.get("id") if isinstance(req, dict) else None
+            line = (json.dumps(out) + "\n").encode("utf-8")
+            with wlock:
+                try:
+                    self.wfile.write(line)
+                    self.wfile.flush()
+                except (OSError, ValueError):
+                    pass
+
+        while True:
+            line = self.rfile.readline(LINE_MAX + 1)
+            if not line:
+                return
+            if len(line) > LINE_MAX:
+                answer({"op": None})
+                return
+            try:
+                req = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue
+            threading.Thread(target=answer, args=(req,), daemon=True).start()
+
+
+class Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"
+
+
+def serve(helper, port):
+    srv = Server(("127.0.0.1", port), Handler)
+    srv.helper = helper
+
+    def retry():
+        while True:
+            time.sleep(RETRY_S)
+            if helper.queued():
+                n = helper.flush_queue()
+                if n:
+                    log.info("sent %d queued item(s)", n)
+    threading.Thread(target=retry, daemon=True).start()
+    return srv
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Earth Traffic helper, beside the game")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--server", default=DEFAULT_SERVER)
+    ap.add_argument("--data", default=os.path.join(os.path.expanduser("~"), ".earth_traffic_helper"))
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    helper = Helper(a.server, a.data)
+    srv = serve(helper, a.port)
+    log.info("Earth Traffic helper %s on 127.0.0.1:%d, server %s, %d queued", VERSION, a.port,
+             helper.server or "(none)", len(helper.queued()))
+    if helper.queued():
+        threading.Thread(target=helper.flush_queue, daemon=True).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
