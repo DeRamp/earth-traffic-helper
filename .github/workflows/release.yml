@@ -1,0 +1,32 @@
+# Publishes a full release when earth_traffic_helper.py on main carries a VERSION that has no release yet.
+# Asset: earth_traffic_helper.py only (BeamNG.Earth's Add-ons page installs the newest full release).
+# Notes: release-notes/<VERSION>.md if it exists.
+name: release
+on:
+  push:
+    branches: [main]
+    paths: [earth_traffic_helper.py, release-notes/**]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the helper
+        run: python3 -m py_compile earth_traffic_helper.py
+      - name: Publish if new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^VERSION = "\([0-9][0-9.]*\)"$/\1/p' earth_traffic_helper.py)
+          if [ -z "$v" ]; then echo "no VERSION line found"; exit 1; fi
+          if gh release view "v$v" >/dev/null 2>&1; then echo "v$v is already released"; exit 0; fi
+          notes="release-notes/$v.md"
+          [ -f "$notes" ] || { echo "Earth Traffic helper $v." > /tmp/notes.md; notes=/tmp/notes.md; }
+          gh release create "v$v" earth_traffic_helper.py --target "$GITHUB_SHA" \
+            --title "Earth Traffic helper $v" --notes-file "$notes" --latest
+          echo "published v$v"
