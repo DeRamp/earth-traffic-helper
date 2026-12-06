@@ -26,29 +26,38 @@ import base64
 import gzip
 import json
 import logging
+import math
 import os
 import re
 import secrets
 import socketserver
 import ssl
+import struct
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 
-VERSION = "1.0.0"
+VERSION = "1.0.2"
 DEFAULT_PORT = 47821                  # (Earth Rally's helper is 47820)
 DEFAULT_SERVER = os.environ.get("EARTH_TRAFFIC_SERVER", "https://earth-rally-stats.station68.workers.dev")
+BRIDGE_COLLECTOR_URL = os.environ.get(
+    "EARTH_BRIDGE_COLLECTOR_URL",
+    "https://beamng-earth-bridge-rail-fixes.yourlocalpcgamer.workers.dev/report",
+)
 HTTP_TIMEOUT_S = 30
 RETRY_S = 300
 LINE_MAX = 8 << 20
 BUNDLE_MAX = 1000 * 1024              # gzip bytes (the server takes up to 1 MiB)
 SHOT_MAX = 2 << 20                    # a screenshot file bigger than this is left out
+BRIDGE_SHOT_MAX = int(1.45 * 1024 * 1024)
 QUEUE_MAX = 100
 MAX_TRIES = 20
 STATS_MAX = 50
 HEX32 = re.compile(r"^[0-9a-f]{32}$")
+BRIDGE_STATES = ("active", "installed_disabled", "not_installed", "unknown")
+_JPEG_STANDALONE_MARKERS = frozenset({0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8})
 
 log = logging.getLogger("earth_traffic_helper")
 
@@ -205,8 +214,12 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 _CLEAN = [
     (re.compile(r"([A-Za-z]:[\\/]+Users[\\/]+)[^\\/\s\"']+", re.I), r"\1<user>"),
     (re.compile(r"(/(?:home|Users)/)[^/\s\"']+"), r"\1<user>"),
-    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "<email>"),
-    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<ip>"),
+    # (only from the start of a run of name characters: from every position of a long run, e.g. a base64 blob in a
+    # log, the search took seconds per 10 KB and minutes for a whole log: issue #80, the second report "hung")
+    (re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.-]+"), "<email>"),
+    # (an IPv4 address; not a version number: one starting with 0 such as BeamNG's 0.40.6.0, or right after a letter
+    # or dot, as scrub.lua does in the game)
+    (re.compile(r"(?<![\w.])(?!0\.)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b(?!\.\d)"), "<ip>"),
     (re.compile(r"\b7656119\d{10}\b"), "<steamid>"),
 ]
 
@@ -227,9 +240,68 @@ def clean_tree(v):
     return v
 
 
+def _strip_jpeg_metadata(data):
+    """Strip JPEG APP0..APP15 and COM metadata markers while preserving image data."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 4 or data[:2] != b"\xff\xd8":
+        raise ValueError("Not a JPEG byte stream")
+    n = len(data)
+    out = bytearray(b"\xff\xd8")
+    pos = 2
+    saw_eoi = False
+    while pos < n:
+        if data[pos] != 0xFF:
+            raise ValueError("Expected JPEG marker")
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            raise ValueError("Truncated JPEG marker")
+        marker = data[pos]
+        pos += 1
+        if marker == 0x00:
+            raise ValueError("Invalid JPEG marker 0xFF00")
+        if marker == 0xD9:
+            out.extend(b"\xff\xd9")
+            saw_eoi = True
+            break
+        if marker in _JPEG_STANDALONE_MARKERS:
+            out.append(0xFF)
+            out.append(marker)
+            continue
+        if pos + 2 > n:
+            raise ValueError("Truncated JPEG segment length")
+        seg_len = struct.unpack_from(">H", data, pos)[0]
+        if seg_len < 2 or pos + seg_len > n:
+            raise ValueError("Invalid JPEG segment length")
+        is_meta = (0xE0 <= marker <= 0xEF) or (marker == 0xFE)
+        if not is_meta:
+            out.append(0xFF)
+            out.append(marker)
+            out.extend(data[pos:pos + seg_len])
+        pos += seg_len
+        if marker == 0xDA:
+            scan_start = pos
+            while pos < n:
+                idx = data.find(b"\xff", pos)
+                if idx == -1 or idx + 1 >= n:
+                    raise ValueError("Truncated JPEG scan data without EOI")
+                nxt = data[idx + 1]
+                if nxt == 0x00 or (0xD0 <= nxt <= 0xD7):
+                    pos = idx + 2
+                    continue
+                out.extend(data[scan_start:idx])
+                pos = idx
+                break
+            else:
+                raise ValueError("Truncated JPEG scan data without EOI")
+    if not saw_eoi:
+        raise ValueError("JPEG missing EOI marker")
+    return bytes(out)
+
+
 class Helper:
-    def __init__(self, server, data_dir, opener=None):
+    def __init__(self, server, data_dir, opener=None, bridge_url=None):
         self.server = (server or "").rstrip("/")
+        self.bridge_url = (bridge_url if bridge_url is not None else BRIDGE_COLLECTOR_URL or "").strip()
         self.data = data_dir
         self.qdir = os.path.join(data_dir, "queue")
         os.makedirs(self.qdir, exist_ok=True)
@@ -253,6 +325,14 @@ class Helper:
         with open(p, "w", encoding="utf-8") as f:
             f.write(r)
         return r
+
+    def tester(self):
+        """The maintainer's own PCs: a file named `tester` in the data folder (or EARTH_TRAFFIC_TESTER=1) marks
+        everything this helper sends as a test, which the stats page keeps apart from players. Read on every send,
+        so making or deleting the file needs no restart."""
+        if os.environ.get("EARTH_TRAFFIC_TESTER") == "1":
+            return True
+        return os.path.exists(os.path.join(self.data, "tester"))
 
     def queued(self):
         try:
@@ -279,12 +359,14 @@ class Helper:
 
     # ---- network
 
-    def post(self, path, body):
-        """(status, answer); status 0 when the server could not be reached."""
-        if not self.server:
+    def post_url(self, url, body, include_test=True):
+        """(status, answer); status 0 when the target URL could not be reached."""
+        if not url:
             return 0, {"error": "no server is set (--server)"}
-        data = json.dumps(body).encode("utf-8")
-        req = urllib.request.Request(self.server + path, data=data, method="POST",
+        if include_test and self.tester():
+            body = dict(body, test=True)
+        data = json.dumps(body, allow_nan=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST",
                                      headers={"content-type": "application/json",
                                               "user-agent": "earth-traffic-helper/" + VERSION})
         try:
@@ -300,6 +382,12 @@ class Helper:
             return e.code, answer
         except (urllib.error.URLError, OSError, ValueError) as e:
             return 0, {"error": "the server cannot be reached (%s)" % getattr(e, "reason", e)}
+
+    def post(self, path, body):
+        """(status, answer); status 0 when the server could not be reached."""
+        if not self.server:
+            return 0, {"error": "no server is set (--server)"}
+        return self.post_url(self.server + path, body, include_test=True)
 
     def _urlopen(self, req, timeout):
         try:
@@ -333,18 +421,145 @@ class Helper:
         return out
 
     @staticmethod
-    def _read_shot(path):
+    def _read_shot_bytes(path, max_bytes=SHOT_MAX):
         p = str(path)
         if not re.search(r"[\\/]hwTraffic[\\/]reports[\\/][0-9a-f]{32}\.jpe?g$", p, re.I):
             log.warning("screenshot path refused: %s", clean(p))
             return None
         try:
-            if os.path.getsize(p) > SHOT_MAX:
+            if os.path.getsize(p) > max_bytes:
                 return None
             with open(p, "rb") as f:
-                return base64.b64encode(f.read()).decode("ascii")
+                return f.read()
         except OSError:
             return None
+
+    @classmethod
+    def _read_shot(cls, path):
+        raw = cls._read_shot_bytes(path, SHOT_MAX)
+        return base64.b64encode(raw).decode("ascii") if raw else None
+
+    @classmethod
+    def _read_bridge_shot(cls, path):
+        raw = cls._read_shot_bytes(path, BRIDGE_SHOT_MAX)
+        if not raw:
+            return None
+        try:
+            raw = _strip_jpeg_metadata(raw)
+        except ValueError:
+            pass
+        if len(raw) > BRIDGE_SHOT_MAX:
+            return None
+        return "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+
+    def build_bridge_report(self, rep, screenshot=None):
+        """Build the JSON payload for the BeamNG.Earth Bridge Report Collector."""
+        if not isinstance(rep, dict) or not HEX32.match(str(rep.get("id", ""))):
+            raise ValueError("a report needs its id")
+        rep = clean_tree(rep)
+        bundle = rep.get("bundle") if isinstance(rep.get("bundle"), dict) else {}
+        gps = bundle.get("gps") if isinstance(bundle.get("gps"), dict) else {}
+        sit = bundle.get("situation") if isinstance(bundle.get("situation"), dict) else (
+            rep.get("situation") if isinstance(rep.get("situation"), dict) else {}
+        )
+        bridge_meta = bundle.get("bridge") if isinstance(bundle.get("bridge"), dict) else {}
+
+        raw_lat = gps.get("lat", rep.get("lat"))
+        raw_lon = gps.get("lon", rep.get("lon"))
+        try:
+            lat = float(raw_lat)
+            lon = float(raw_lon)
+        except (TypeError, ValueError):
+            raise ValueError("bridge reports require valid GPS coordinates")
+        if not (math.isfinite(lat) and -90.0 <= lat <= 90.0 and math.isfinite(lon) and -180.0 <= lon <= 180.0):
+            raise ValueError("bridge reports require valid GPS coordinates")
+
+        text = str(rep.get("text") or "").strip()
+        first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+        summary = (first_line or f"In-game bridge report @ {lat:.5f}, {lon:.5f}")[:200]
+
+        bf_installed = bool(rep.get("bridgeFixesInstalled"))
+        bf_state = rep.get("bridgeFixesState")
+        if bf_state not in BRIDGE_STATES:
+            bf_state = "active" if bf_installed else "not_installed"
+
+        out = {
+            "lat": round(lat, 7),
+            "lon": round(lon, 7),
+            "kind": "bridge",
+            "summary": summary,
+            "addonId": "hwTraffic",
+            "sourceMod": "hwTraffic",
+            "bridgeFixesInstalled": bf_installed,
+            "bridgeFixesState": bf_state,
+        }
+        if text:
+            out["note"] = text[:2000]
+        bf_ver = rep.get("bridgeFixesVersion")
+        if isinstance(bf_ver, str) and bf_ver.strip():
+            out["bridgeFixesVersion"] = bf_ver.strip()[:64]
+        earth_ver = rep.get("earth") or sit.get("earth")
+        if isinstance(earth_ver, str) and earth_ver.strip():
+            out["earthVersion"] = earth_ver.strip()[:64]
+        addon_ver = rep.get("mod")
+        if isinstance(addon_ver, str) and addon_ver.strip():
+            out["addonVersion"] = addon_ver.strip()[:64]
+        anchor_id = bridge_meta.get("anchorId") or rep.get("anchorId")
+        if isinstance(anchor_id, str) and anchor_id.strip():
+            out["anchorId"] = anchor_id.strip()[:128]
+
+        def _clamp_num(val, lo, hi):
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                return round(max(lo, min(hi, float(val))), 2)
+            return None
+
+        heading = _clamp_num(gps.get("heading", rep.get("headingDeg")), -360.0, 360.0)
+        if heading is not None:
+            out["headingDeg"] = heading
+        alt_m = _clamp_num(gps.get("alt", rep.get("altM")), -1000.0, 100000.0)
+        if alt_m is not None:
+            out["altM"] = alt_m
+        raw_speed_ms = bridge_meta.get("speedMs")
+        if raw_speed_ms is None and isinstance(sit.get("speed_kmh"), (int, float)):
+            raw_speed_ms = float(sit["speed_kmh"]) / 3.6
+        speed_ms = _clamp_num(raw_speed_ms, -1000.0, 1000.0)
+        if speed_ms is not None:
+            out["speedMs"] = speed_ms
+
+        cam = bridge_meta.get("camera")
+        if isinstance(cam, dict):
+            out["camera"] = cam
+
+        nearest = {}
+        for k, src_val in (
+            ("map", rep.get("map")),
+            ("vehicle", rep.get("vehicle")),
+            ("region", rep.get("region") or sit.get("region")),
+            ("corridor", sit.get("corridor") or sit.get("tier")),
+            ("game", rep.get("game")),
+        ):
+            if isinstance(src_val, str) and src_val.strip():
+                nearest[k] = src_val.strip()[:128]
+        if nearest:
+            out["nearest"] = nearest
+
+        if screenshot and rep.get("screenshot"):
+            shot_url = self._read_bridge_shot(screenshot)
+            if shot_url:
+                out["screenshot"] = shot_url
+        return out
+
+    def send_bridge_report(self, msg):
+        st, a = self.post_url(self.bridge_url, msg, include_test=False)
+        log.info("bridge report: server %s, %s%s", st or "unreachable", a.get("status") or a.get("error"),
+                 " #%s" % (a.get("issue") or a.get("issueNumber")) if (a.get("issue") or a.get("issueNumber")) else "")
+        if st in (200, 201) and a.get("ok"):
+            return "sent", a
+        if st == 429:
+            return "limited", a
+        if st == 0 or st >= 500:
+            return "later", a
+        return "refused", a
 
     @staticmethod
     def _pack(bundle):
@@ -371,6 +586,8 @@ class Helper:
 
     def send_report(self, msg):
         st, a = self.post("/v1/report", msg)
+        log.info("report %s: server %s, %s%s", str(msg.get("id", "?"))[:8], st or "unreachable", a.get("status") or a.get("error"),
+                 " #%s" % a["issue"] if a.get("issue") else "")
         if st == 200 and a.get("ok"):
             return "sent", a
         if st == 429:
@@ -380,7 +597,26 @@ class Helper:
         return "refused", a
 
     def report(self, req):
-        msg = self.build_report(req.get("report"), req.get("screenshot"))
+        rep = req.get("report")
+        if isinstance(rep, dict) and rep.get("category") == "bridge":
+            try:
+                msg = self.build_bridge_report(rep, req.get("screenshot"))
+            except ValueError as e:
+                return {"ok": False, "error": str(e)}
+            with self.lock:
+                how, a = self.send_bridge_report(msg)
+                if how == "sent":
+                    return {
+                        "ok": True,
+                        "status": a.get("status") or "issue",
+                        "issue": a.get("issue") or a.get("issueNumber"),
+                        "issueUrl": a.get("issueUrl"),
+                    }
+                if how in ("later", "limited"):
+                    self._keep("bridge_report", rep["id"], msg)
+                    return {"ok": True, "status": "queued", "why": a.get("error")}
+            return {"ok": False, "error": a.get("error") or "the bridge collector refused the report"}
+        msg = self.build_report(rep, req.get("screenshot"))
         with self.lock:
             how, a = self.send_report(msg)
             if how == "sent":
@@ -398,6 +634,8 @@ class Helper:
             return {"ok": False, "error": "stats: 1 to %d events" % STATS_MAX}
         events = clean_tree(events)
         st, a = self.post("/v1/events", {"app": "traffic", "events": events})
+        log.info("stats: %d event(s) (%s), server %s", len(events),
+                 ", ".join(sorted({str(e.get("event")) for e in events if isinstance(e, dict)})), st or "unreachable")
         if st in (200, 204):
             return {"ok": True}
         if st == 0 or st >= 500:
@@ -419,7 +657,9 @@ class Helper:
                 except (OSError, ValueError):
                     self._drop(name)
                     continue
-                if q.get("kind") == "report":
+                if q.get("kind") == "bridge_report":
+                    how, _ = self.send_bridge_report(q["item"])
+                elif q.get("kind") == "report":
                     how, _ = self.send_report(q["item"])
                 else:
                     st, _ = self.post("/v1/events", {"app": "traffic", "events": q["item"]})
@@ -441,7 +681,8 @@ class Helper:
     # ---- requests
 
     def hello(self, _req):
-        return {"ok": True, "version": VERSION, "server": self.server or None, "queued": len(self.queued())}
+        return {"ok": True, "version": VERSION, "server": self.server or None, "queued": len(self.queued()),
+                "tester": self.tester()}
 
     OPS = ("hello", "report", "stats")
 
@@ -473,7 +714,10 @@ class Handler(socketserver.StreamRequestHandler):
                     pass
 
         while True:
-            line = self.rfile.readline(LINE_MAX + 1)
+            try:
+                line = self.rfile.readline(LINE_MAX + 1)
+            except (ConnectionError, OSError):
+                return                   # (the game closed its side: normal when a level unloads or the game quits)
             if not line:
                 return
             if len(line) > LINE_MAX:
@@ -515,8 +759,8 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     helper = Helper(a.server, a.data)
     srv = serve(helper, a.port)
-    log.info("Earth Traffic helper %s on 127.0.0.1:%d, server %s, %d queued", VERSION, a.port,
-             helper.server or "(none)", len(helper.queued()))
+    log.info("Earth Traffic helper %s on 127.0.0.1:%d, server %s, %d queued%s", VERSION, a.port,
+             helper.server or "(none)", len(helper.queued()), ", TESTER (sends are marked as tests)" if helper.tester() else "")
     if helper.queued():
         threading.Thread(target=helper.flush_queue, daemon=True).start()
     try:
